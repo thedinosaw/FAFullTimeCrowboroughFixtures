@@ -1,0 +1,179 @@
+export default {
+  async fetch(request) {
+    const url = new URL(request.url);
+
+    const leagueUrl =
+      url.searchParams.get('source') ||
+      'https://fulltime.thefa.com/fixtures.html?league=4344945';
+
+    const keyword =
+      (url.searchParams.get('team') || 'Langton Green').toLowerCase();
+
+    const lookAheadDays = Number(url.searchParams.get('days') || '14');
+
+    try {
+      const response = await fetch(leagueUrl, {
+        headers: {
+          'user-agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36',
+          accept:
+            'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+        }
+      });
+
+      if (!response.ok) {
+        return json(
+          {
+            ok: false,
+            error: `Upstream returned HTTP ${response.status}`,
+            source: leagueUrl
+          },
+          502
+        );
+      }
+
+      const html = await response.text();
+      const fixtures = extractFixtures(html, keyword)
+        .filter(f => withinWindow(f.dateIso, lookAheadDays))
+        .sort((a, b) => {
+          if (a.dateIso !== b.dateIso) return a.dateIso.localeCompare(b.dateIso);
+          return (a.time || '').localeCompare(b.time || '');
+        });
+
+      return json({
+        ok: true,
+        source: leagueUrl,
+        team: keyword,
+        count: fixtures.length,
+        generatedAt: new Date().toISOString(),
+        fixtures
+      });
+    } catch (err) {
+      return json(
+        {
+          ok: false,
+          error: String(err.message || err),
+          source: leagueUrl
+        },
+        500
+      );
+    }
+  }
+};
+
+function extractFixtures(html, keyword) {
+  let text = html;
+
+  text = text.replace(/<script[\s\S]*?<\/script>/gi, ' ');
+  text = text.replace(/<style[\s\S]*?<\/style>/gi, ' ');
+  text = text.replace(/<!--[\s\S]*?-->/g, ' ');
+  text = text.replace(/<br\s*\/?>/gi, '\n');
+  text = text.replace(/<\/(p|div|li|tr|td|th|a|span|section|h1|h2|h3|h4)>/gi, '\n');
+  text = text.replace(/<[^>]+>/g, ' ');
+  text = decodeEntities(text);
+  text = text.replace(/\u00a0/g, ' ');
+  text = text.replace(/[ \t]+/g, ' ');
+  text = text.replace(/\n+/g, '\n');
+
+  const lines = text
+    .split('\n')
+    .map(s => s.trim())
+    .filter(Boolean);
+
+  const fixtures = [];
+  const seen = new Set();
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+
+    const match = line.match(/^(\d{2})\/(\d{2})\/(\d{2})(?:\s+(\d{2}:\d{2}))?$/);
+    if (!match) continue;
+
+    const dd = Number(match[1]);
+    const mm = Number(match[2]) - 1;
+    const yy = 2000 + Number(match[3]);
+    const dateObj = new Date(Date.UTC(yy, mm, dd));
+    const dateIso = dateObj.toISOString().slice(0, 10);
+    const time = match[4] || '';
+
+    const next = lines.slice(i + 1, i + 8);
+    const joined = next.join(' | ').toLowerCase();
+
+    if (!joined.includes(keyword)) continue;
+
+    const vsIndex = next.findIndex(x => x === 'VS');
+    if (vsIndex <= 0 || vsIndex >= next.length - 1) continue;
+
+    const home = clean(next[vsIndex - 1]);
+    const away = clean(next[vsIndex + 1]);
+
+    if (!home || !away) continue;
+
+    let venue = '';
+    let ageGroup = '';
+    for (const item of next) {
+      if (!venue && /venue[: ]/i.test(item)) {
+        venue = item.replace(/^venue[: ]*/i, '').trim();
+      }
+      if (!ageGroup) {
+        const m = item.match(/\bU\d{1,2}\b/i);
+        if (m) ageGroup = m[0].toUpperCase();
+      }
+    }
+
+    const key = [dateIso, time, home, away].join('|');
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    fixtures.push({
+      dateIso,
+      time,
+      home,
+      away,
+      venue,
+      ageGroup,
+      competition: 'Fixture'
+    });
+  }
+
+  return fixtures;
+}
+
+function withinWindow(dateIso, daysAhead) {
+  const today = new Date();
+  today.setUTCHours(0, 0, 0, 0);
+
+  const end = new Date(today);
+  end.setUTCDate(end.getUTCDate() + daysAhead);
+
+  const fixtureDate = new Date(`${dateIso}T00:00:00Z`);
+  return fixtureDate >= today && fixtureDate <= end;
+}
+
+function clean(s) {
+  return (s || '').replace(/\s+/g, ' ').trim();
+}
+
+function decodeEntities(str) {
+  const map = {
+    '&amp;': '&',
+    '&quot;': '"',
+    '&#39;': "'",
+    '&apos;': "'",
+    '&lt;': '<',
+    '&gt;': '>',
+    '&nbsp;': ' '
+  };
+  return str.replace(/&amp;|&quot;|&#39;|&apos;|&lt;|&gt;|&nbsp;/g, m => map[m] || m);
+}
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data, null, 2), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=UTF-8',
+      'access-control-allow-origin': '*',
+      'cache-control': 'no-store'
+    }
+  });
+}
